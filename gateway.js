@@ -14,6 +14,29 @@ function safeJson(text) {
   }
 }
 
+/** 是否为连接层瞬时故障（响应头之前失败），可安全重放请求。业务 HTTP 错误不在此列。 */
+function isRetryableNetworkError(err) {
+  if (!err || err?.name === "AbortError") return false;
+  const code = String(err?.cause?.code ?? err?.code ?? "");
+  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)$/i.test(code)) {
+    return true;
+  }
+  const msg = `${err?.message ?? ""} ${err?.cause?.message ?? ""}`;
+  return /socket hang up|fetch failed|premature close|terminated/i.test(msg);
+}
+
+/** 可中断的退避等待，abort 时立即返回。 */
+function backoff(ms, signal) {
+  return new Promise((resolve) => {
+    if (signal?.aborted) return resolve();
+    const timer = setTimeout(resolve, ms);
+    signal?.addEventListener("abort", () => {
+      clearTimeout(timer);
+      resolve();
+    }, { once: true });
+  });
+}
+
 /** 补齐 llm seam 未返回的上下文/输出上限（来自 JoyinCode 注入的模型目录）。 */
 function metaOf(id) {
   const hit = envModels().find((m) => m?.id === id);
@@ -120,7 +143,11 @@ export async function handleChatCompletions(req, res, { settings, credentials })
   }
 
   const controller = new AbortController();
-  req.on("close", () => controller.abort());
+  // 仅在客户端真正断开时 abort；"close" 在请求体读完后也会触发。
+  req.on("aborted", () => controller.abort());
+  res.on("close", () => {
+    if (!res.writableFinished) controller.abort();
+  });
 
   const upstream = await buildUpstreamRequest({
     providerId: provider.providerId,
@@ -133,14 +160,42 @@ export async function handleChatCompletions(req, res, { settings, credentials })
     return json(res, 501, { error: { message: upstream.message } });
   }
 
+  // 连接层瞬时故障（ECONNRESET / socket hang up）重试：最多 3 次尝试，指数退避。
+  // 仅重放可判定为网络层的错误；响应头已到达的 HTTP 错误走下面的 !ok 分支，不重试。
+  const MAX_ATTEMPTS = 3;
   let upstreamRes;
-  try {
-    upstreamRes = await fetch(upstream.url, upstream.init);
-  } catch (err) {
-    if (controller.signal.aborted) return;
+  let lastErr;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      upstreamRes = await fetch(upstream.url, upstream.init);
+      lastErr = undefined;
+      break;
+    } catch (err) {
+      if (controller.signal.aborted) {
+        if (!res.headersSent && !res.writableEnded) {
+          json(res, 499, { error: { message: "客户端已取消请求" } });
+        }
+        return;
+      }
+      lastErr = err;
+      if (attempt < MAX_ATTEMPTS && isRetryableNetworkError(err)) {
+        await backoff(150 * 2 ** (attempt - 1), controller.signal);
+        if (controller.signal.aborted) {
+          if (!res.headersSent && !res.writableEnded) {
+            json(res, 499, { error: { message: "客户端已取消请求" } });
+          }
+          return;
+        }
+        continue;
+      }
+      break;
+    }
+  }
+
+  if (!upstreamRes) {
     return json(res, 502, {
       error: {
-        message: `上游请求失败：${err?.message ?? err}`,
+        message: `上游请求失败：${lastErr?.message ?? lastErr}`,
         provider: provider.providerId,
         family: upstream.family,
       },

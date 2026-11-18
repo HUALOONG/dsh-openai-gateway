@@ -143,6 +143,14 @@ export function apply(ctx, config = {}) {
           });
         });
 
+        // keep-alive 加固：调用方（WorkBuddy 等 OpenAI SDK）会复用连接。Node 默认
+        // keepAliveTimeout=5s，若服务端在空闲 5s 后关闭连接、而客户端连接池仍持有它，
+        // 下一次复用会拿到已断开的 socket，表现为 ECONNRESET / socket hang up —— 即
+        // "响应头之前的连接层失败"。这里显著拉长空闲超时以覆盖客户端的典型复用间隔。
+        // 约束：headersTimeout 必须严格大于 keepAliveTimeout，否则 Node 会告警并纠正。
+        const KEEP_ALIVE_MS = 120_000;
+        aliasServer.keepAliveTimeout = KEEP_ALIVE_MS;
+        aliasServer.headersTimeout = KEEP_ALIVE_MS + 10_000;
         aliasServer.on("error", (err) => {
           alias.status = err?.code === "EADDRINUSE" ? "occupied" : "error";
           alias.error = err?.message ?? String(err);
