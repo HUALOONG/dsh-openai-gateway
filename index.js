@@ -14,8 +14,9 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { json, requestBody, isLocalRequest } from "./util.js";
 import { createKey, listKeys, revokeKey, requireGatewayAuth, verifyKey } from "./auth.js";
-import { handleChatCompletions, handleListModels, handleInfo } from "./gateway.js";
+import { handleChatCompletions, handleListModels, handleInfo, handleContext, handleContextHistory, handleContextHistoryDelete, handleContextDetail } from "./gateway.js";
 import { collectProviders, PROVIDER_IDS } from "./providers.js";
+import { configureHistory } from "./context.js";
 
 const SELF = (() => {
   try {
@@ -43,6 +44,13 @@ export function apply(ctx, config = {}) {
   const requireKeyForModels = config.requireKeyForModels !== false;
   const requireKeyForChat = config.requireKeyForChat !== false;
   const fixedPort = Number(config.fixedPort ?? DEFAULT_FIXED_PORT) || 0;
+
+  // 请求历史洞察：默认开启，容量默认 500 条。config.recordContextHistory=false 可关闭。
+  // config.recordContextDetail=false 只统计、不保存原文（低内存/高隐私场景）。
+  configureHistory(
+    config.recordContextHistory === false ? 0 : (config.contextHistoryLimit ?? undefined),
+    config.recordContextDetail !== false,
+  );
 
   /** 固定端口别名状态（供 /v1/info 展示）。 */
   const alias = {
@@ -81,6 +89,28 @@ export function apply(ctx, config = {}) {
       });
     };
 
+    const contextHandler = async (req, res) => {
+      if (requireKeyForChat && !(await requireGatewayAuth(credentials, req, res))) return;
+      await handleContext(req, res);
+    };
+
+    // 历史端点：本机免鉴权（JoyinCode 页面同源 fetch 不带密钥）；跨机需密钥。
+    const contextHistoryHandler = async (req, res) => {
+      if (!(await allowInfoAccess(req, res, credentials))) return;
+      if (req.method === "DELETE") {
+        if (!isLocalRequest(req)) return json(res, 403, { error: { message: "清空历史仅允许本机请求" } });
+        await handleContextHistoryDelete(req, res);
+        return;
+      }
+      await handleContextHistory(req, res, { meta });
+    };
+
+    // 详情端点：本机免鉴权（同源页面按 seq 拉取原文）；跨机需密钥。
+    const contextDetailHandler = async (req, res) => {
+      if (!(await allowInfoAccess(req, res, credentials))) return;
+      await handleContextDetail(req, res);
+    };
+
     const keysHandler = async (req, res) => {
       // 管理面仅限本机，避免对外暴露。
       if (!isLocalRequest(req)) return json(res, 403, { error: { message: "密钥管理仅允许本机请求" } });
@@ -116,6 +146,9 @@ export function apply(ctx, config = {}) {
       { path: "/v1/chat/completions", handler: chatHandler },
       { path: "/v1/models", handler: modelsHandler },
       { path: "/v1/info", handler: infoHandler },
+      { path: "/v1/context", handler: contextHandler },
+      { path: "/v1/context/history", handler: contextHistoryHandler },
+      { path: "/v1/context/detail", handler: contextDetailHandler },
       { path: "/v1/keys", handler: keysHandler },
     ];
     const byPath = new Map(routes.map((r) => [r.path, r.handler]));

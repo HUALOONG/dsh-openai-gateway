@@ -166,7 +166,7 @@ const base = `http://127.0.0.1:${port}`;
 const aliasBase = `http://127.0.0.1:${aliasPort}`;
 
 check("插件注入 webServer 等依赖", main.injected);
-check("注册 4 条路由", main.routes.size === 4, [...main.routes.keys()].join(", "));
+check("注册 7 条路由", main.routes.size === 7, [...main.routes.keys()].join(", "));
 
 // 3.1 /v1/info 本机免鉴权，且返回真实端口
 {
@@ -200,6 +200,47 @@ let secret = null;
   const j = await r.json();
   check("/v1/models 带密钥返回 200", r.status === 200, `status=${r.status}`);
   check("/v1/models 枚举到 2 个模型", j.data?.length === 2, JSON.stringify(j.data?.map((m) => m.id)));
+}
+
+// 3.4b /v1/context 上下文组成分析（鉴权、估算、占比）
+{
+  const noKey = await fetch(`${base}/v1/context`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ messages: [{ role: "user", content: "hi" }] }),
+  });
+  check("/v1/context 无密钥返回 401", noKey.status === 401, `status=${noKey.status}`);
+
+  const r = await fetch(`${base}/v1/context`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+    body: JSON.stringify({
+      messages: [
+        { role: "system", content: "你是助手，请简明回答" },
+        { role: "user", content: "你好世界" },
+        { role: "assistant", content: "你好" },
+        { role: "tool", content: "工具返回结果" },
+      ],
+      tools: [{ type: "function", function: { name: "lookup" } }],
+    }),
+  });
+  const j = await r.json();
+  check("/v1/context 带密钥返回 200", r.status === 200, `status=${r.status}`);
+  check("/v1/context 标记为估算", j.estimated === true && j.object === "context.composition", `${j.estimated}/${j.object}`);
+  check("/v1/context 五类齐全", j.categories?.length === 5 && ["system", "tools", "user", "assistant", "tool"].every((k) => j.categories.some((c) => c.key === k)), JSON.stringify(j.categories?.map((c) => c.key)));
+  check("/v1/context token 汇总一致", j.totalTokens > 0 && j.categories.reduce((s, c) => s + c.tokens, 0) === j.totalTokens, `total=${j.totalTokens}`);
+  check("/v1/context 占比和约为 1", Math.abs(j.categories.reduce((s, c) => s + c.share, 0) - 1) < 0.001, String(j.categories.reduce((s, c) => s + c.share, 0)));
+  check("/v1/context tools 定义计入 tools 类", (j.categories.find((c) => c.key === "tools")?.tokens ?? 0) > 0, String(j.categories.find((c) => c.key === "tools")?.tokens));
+  check("/v1/context 消息分类正确", j.messages?.[0]?.category === "system" && j.messages?.[3]?.category === "tool", JSON.stringify(j.messages?.map((m) => m.category)));
+
+  const bad = await fetch(`${base}/v1/context`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+    body: JSON.stringify({ foo: "bar" }),
+  });
+  check("/v1/context 缺 messages 返回 400", bad.status === 400, `status=${bad.status}`);
+  const wrongMethod = await fetch(`${base}/v1/context`, { headers: { authorization: `Bearer ${secret}` } });
+  check("/v1/context 非 POST 返回 405", wrongMethod.status === 405, `status=${wrongMethod.status}`);
 }
 
 // 3.5 非流式补全
@@ -237,6 +278,62 @@ let secret = null;
   check("流式补全返回 SSE", (r.headers.get("content-type") ?? "").includes("text/event-stream"));
   check("流式增量拼接完整", deltas === "你好，世界", deltas);
   check("流式以 [DONE] 结束", text.includes("data: [DONE]"));
+}
+
+// 3.6b /v1/context/history 请求历史洞察（本机免鉴权、只存统计不含原文）
+{
+  await sleep(50); // 等待 finish 事件落库
+  const r = await fetch(`${base}/v1/context/history?limit=10`);
+  const j = await r.json();
+  check("/v1/context/history 本机免鉴权可访问", r.status === 200, `status=${r.status}`);
+  check("/v1/context/history 记录到补全请求", (j.count ?? 0) >= 2, `count=${j.count}`);
+  check("/v1/context/history 汇总 token 为正", (j.summary?.totalTokens ?? 0) > 0, `total=${j.summary?.totalTokens}`);
+  check("/v1/context/history 五类汇总齐全", Object.keys(j.summary?.byCategory ?? {}).length === 5, JSON.stringify(Object.keys(j.summary?.byCategory ?? {})));
+  check("/v1/context/history 最新在前", (j.data?.[0]?.seq ?? 0) > (j.data?.[1]?.seq ?? 0), `${j.data?.[0]?.seq} vs ${j.data?.[1]?.seq}`);
+  check("/v1/context/history 记录状态码与耗时", [200, 201].includes(j.data?.[0]?.status) && typeof j.data?.[0]?.durationMs === "number", `status=${j.data?.[0]?.status} ms=${j.data?.[0]?.durationMs}`);
+  check("/v1/context/history 不泄露消息原文", !JSON.stringify(j).includes("ECHO:ping") && !JSON.stringify(j).includes("你好世界"), "无原文");
+  check("/v1/context/history 区分 stream 标记", j.data?.some((x) => x.stream === true) && j.data?.some((x) => x.stream === false), JSON.stringify(j.data?.map((x) => x.stream)));
+
+  // 会话指纹（system + 首条 user 的稳定哈希，无状态协议下的近似会话 ID）
+  check("历史记录含 sessionId 字段", j.data?.every((x) => typeof x.sessionId === "string" && /^s-[0-9a-f]{8}$/.test(x.sessionId)), JSON.stringify(j.data?.map((x) => x.sessionId)));
+  check("不同首条 user 产生不同会话指纹", new Set(j.data?.map((x) => x.sessionId)).size > 1, JSON.stringify(j.data?.map((x) => x.sessionId)));
+  check("summary 含会话分组统计", typeof j.summary?.sessionCount === "number" && Array.isArray(j.summary?.bySession), `sessionCount=${j.summary?.sessionCount}`);
+  check("会话分组请求数合计等于 count", (j.summary?.bySession ?? []).reduce((s, x) => s + x.requests, 0) === j.count, JSON.stringify(j.summary?.bySession?.map((x) => x.requests)));
+  check("会话分组按请求数降序", (j.summary?.bySession ?? []).every((x, i, arr) => i === 0 || arr[i - 1].requests >= x.requests), JSON.stringify(j.summary?.bySession?.map((x) => x.requests)));
+  check("会话指纹不含 user 内容明文", j.data?.every((x) => !JSON.stringify(x.sessionId).includes("ping")), "无原文");
+  check("历史列表标记 hasDetail", j.data?.every((x) => x.hasDetail === true), JSON.stringify(j.data?.map((x) => x.hasDetail)));
+  check("历史响应含 detailEnabled=true", j.detailEnabled === true, String(j.detailEnabled));
+
+  const wrongMethod = await fetch(`${base}/v1/context/history`, { method: "POST" });
+  check("/v1/context/history 非 GET/DELETE 返回 405", wrongMethod.status === 405, `status=${wrongMethod.status}`);
+
+  // 3.6c /v1/context/detail 按需拉取单条完整原文（本机免鉴权）
+  {
+    const targetSeq = j.data?.[0]?.seq;
+    const r = await fetch(`${base}/v1/context/detail?seq=${targetSeq}`);
+    const d = await r.json();
+    check("/v1/context/detail 本机免鉴权可访问", r.status === 200, `status=${r.status}`);
+    check("/v1/context/detail object 正确", d.object === "context.detail" && d.estimated === true, `${d.object}/${d.estimated}`);
+    check("/v1/context/detail 返回对应 seq", d.seq === targetSeq, `${d.seq} vs ${targetSeq}`);
+    check("/v1/context/detail 含 messages 原文", Array.isArray(d.messages) && d.messages.length > 0, JSON.stringify(d.messages?.length));
+    check("/v1/context/detail 五类 token 齐全", d.categories?.length === 5, JSON.stringify(d.categories?.map((c) => c.key)));
+    check("/v1/context/detail token 汇总一致", d.categories?.reduce((s, c) => s + c.tokens, 0) === d.totalTokens, `${d.totalTokens}`);
+
+    const missing = await fetch(`${base}/v1/context/detail`);
+    check("/v1/context/detail 缺 seq 返回 400", missing.status === 400, `status=${missing.status}`);
+    const invalid = await fetch(`${base}/v1/context/detail?seq=abc`);
+    check("/v1/context/detail 非数字 seq 返回 400", invalid.status === 400, `status=${invalid.status}`);
+    const notFound = await fetch(`${base}/v1/context/detail?seq=999999`);
+    check("/v1/context/detail 不存在 seq 返回 404", notFound.status === 404, `status=${notFound.status}`);
+    const badMethod = await fetch(`${base}/v1/context/detail?seq=${targetSeq}`, { method: "POST" });
+    check("/v1/context/detail 非 GET 返回 405", badMethod.status === 405, `status=${badMethod.status}`);
+  }
+
+  const cleared = await fetch(`${base}/v1/context/history`, { method: "DELETE" });
+  const cj = await cleared.json();
+  check("DELETE /v1/context/history 清空成功", cleared.status === 200 && cj.cleared === true, `status=${cleared.status}`);
+  const after = await (await fetch(`${base}/v1/context/history`)).json();
+  check("清空后 count 归零", after.count === 0, `count=${after.count}`);
 }
 
 // 3.7 未知模型
@@ -278,6 +375,14 @@ let secret = null;
   });
   const cj = await chat.json();
   check("别名上非流式补全可用", chat.status === 200 && cj.choices?.[0]?.message?.content === "ECHO:alias", `status=${chat.status}`);
+
+  const ctxAlias = await fetch(`${aliasBase}/v1/context`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${viaKey}` },
+    body: JSON.stringify({ messages: [{ role: "user", content: "别名上下文" }] }),
+  });
+  const ctxj = await ctxAlias.json();
+  check("别名上 /v1/context 可用", ctxAlias.status === 200 && ctxj.totalTokens > 0, `status=${ctxAlias.status} total=${ctxj.totalTokens}`);
   check("别名上未知路径 404", (await fetch(`${aliasBase}/nope`)).status === 404);
   check("主路由同时可用", (await fetch(`${base}/v1/models`, { headers: { authorization: `Bearer ${secret}` } })).status === 200);
 }

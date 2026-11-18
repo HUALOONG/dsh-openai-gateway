@@ -5,6 +5,7 @@
 import { json, requestBody } from "./util.js";
 import { resolveProvider, buildUpstreamRequest, providerFamily, envModels } from "./providers.js";
 import { countKeys } from "./auth.js";
+import { analyzeContext, recordRequest, listHistory, clearHistory, getHistoryDetail } from "./context.js";
 
 function safeJson(text) {
   try {
@@ -132,6 +133,24 @@ export async function handleChatCompletions(req, res, { settings, credentials })
     return json(res, 400, { error: { message: "缺少 messages 字段" } });
   }
 
+  // 请求历史：在 finish 时统一记录（覆盖所有返回路径），带状态码与耗时。
+  // 只记录统计信息，不保存消息原文。
+  const startedAt = Date.now();
+  let recorded = false;
+  const recordOnce = (status) => {
+    if (recorded) return;
+    recorded = true;
+    try {
+      recordRequest(body, { status, durationMs: Date.now() - startedAt });
+    } catch {
+      // 记录失败不影响响应
+    }
+  };
+  if (typeof res.on === "function") {
+    res.on("finish", () => recordOnce(res.statusCode ?? null));
+    res.on("close", () => recordOnce(res.statusCode ?? null));
+  }
+
   const provider = resolveProvider(settings, model);
   if (!provider) {
     return json(res, 404, {
@@ -238,6 +257,64 @@ export async function handleChatCompletions(req, res, { settings, credentials })
 }
 
 /**
+ * POST /v1/context —— 上下文组成估算（本地纯计算，不访问上游）。
+ * 接收 { messages, tools? }，返回 system/tools/user/assistant/tool 五类的
+ * 估算 token 与占比。鉴权与补全端点一致（由 index.js 的 handler 负责）。
+ */
+export async function handleContext(req, res) {
+  if (req.method !== "POST") return json(res, 405, { error: { message: "Method not allowed" } });
+
+  let body;
+  try {
+    body = await requestBody(req);
+  } catch {
+    return json(res, 400, { error: { message: "请求体解析失败或非 JSON" } });
+  }
+  if (!Array.isArray(body?.messages)) {
+    return json(res, 400, { error: { message: "缺少 messages 数组" } });
+  }
+
+  json(res, 200, analyzeContext(body));
+}
+
+/**
+ * GET /v1/context/history —— 请求历史洞察（本机免鉴权，与 /v1/info 同策略）。
+ * 供 JoyinCode 内嵌页面同源拉取。只含统计信息，不含消息原文。
+ */
+export async function handleContextHistory(req, res, { meta } = {}) {
+  if (req.method !== "GET") return json(res, 405, { error: { message: "Method not allowed" } });
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const limit = Number(url.searchParams.get("limit") ?? 100);
+  const result = listHistory(limit);
+  // 带上插件元信息，便于页面判断来源与固定端口别名状态。
+  json(res, 200, { ...result, alias: meta?.alias ?? null });
+}
+
+/** DELETE /v1/context/history —— 清空历史（仅本机）。 */
+export async function handleContextHistoryDelete(req, res) {
+  if (req.method !== "DELETE") return json(res, 405, { error: { message: "Method not allowed" } });
+  clearHistory();
+  json(res, 200, { ok: true, cleared: true });
+}
+
+/**
+ * GET /v1/context/detail?seq=N —— 按 seq 拉取单条请求的完整上下文原文（本机）。
+ * 不随历史列表下发，点开某条时按需读取；避免轮询时传输大体积原文。
+ */
+export async function handleContextDetail(req, res) {
+  if (req.method !== "GET") return json(res, 405, { error: { message: "Method not allowed" } });
+  const url = new URL(req.url ?? "/", "http://127.0.0.1");
+  const seq = url.searchParams.get("seq");
+  if (seq === null || seq === "" || !Number.isFinite(Number(seq))) {
+    return json(res, 400, { error: { message: "缺少有效的 seq 参数" } });
+  }
+  const detail = getHistoryDetail(seq);
+  if (!detail) return json(res, 404, { error: { message: `未找到 seq=${seq} 的记录` } });
+  if (detail.ok === false) return json(res, 409, detail);
+  json(res, 200, detail);
+}
+
+/**
  * GET /v1/info —— 运行状态与监听端口。
  * 这是"显示监听端口"的核心：直接读取 DSH WebServer 的 host/port/protocol。
  * 本机访问无需密钥；非本机访问需 Bearer 密钥。
@@ -304,6 +381,9 @@ export async function handleInfo(req, res, ctx) {
       { method: "POST", path: "/v1/chat/completions", auth: "bearer", description: "OpenAI 兼容对话补全（支持 stream）" },
       { method: "GET", path: "/v1/models", auth: "bearer", description: "列出 DSH 当前可用模型" },
       { method: "GET", path: "/v1/info", auth: "local-or-bearer", description: "运行状态与监听端口" },
+      { method: "POST", path: "/v1/context", auth: "bearer", description: "上下文组成估算" },
+      { method: "GET", path: "/v1/context/history", auth: "local-or-bearer", description: "请求历史洞察（统计，不含原文）" },
+      { method: "GET", path: "/v1/context/detail", auth: "local-or-bearer", description: "按 seq 拉取单条完整原文（按需）" },
       { method: "POST", path: "/v1/keys", auth: "local-only", description: "创建网关 API Key" },
       { method: "GET", path: "/v1/keys", auth: "local-only", description: "列出网关 API Key（不含明文）" },
       { method: "DELETE", path: "/v1/keys?id=...", auth: "local-only", description: "吊销网关 API Key" },

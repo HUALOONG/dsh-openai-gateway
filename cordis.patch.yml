@@ -12,3 +12,11 @@
         # 是否要求 Bearer 密钥（默认 true）。仅本机调试时可置 false。
         requireKeyForChat: true
         requireKeyForModels: true
+        # 请求历史洞察（供 JoyinCode「网关洞察」页面使用）：记录 token 统计与会话指纹。
+        # 列表端点不含原文；完整原文按配置另存内存，点开记录时按 seq 拉取。
+        # recordContextHistory=false 完全关闭；contextHistoryLimit 控制容量（默认 500，上限 5000）。
+        recordContextHistory: true
+        # contextHistoryLimit: 500
+        # 是否保存完整上下文原文（供详情页查看系统提示词/工具定义/用户消息）。默认 true。
+        # 含大量工具定义时内存占用较高，建议调低 contextHistoryLimit；设 false 则只统计不存原文（此时无法看详情）。
+        # recordContextDetail: true
