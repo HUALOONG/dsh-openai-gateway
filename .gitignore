@@ -29,6 +29,9 @@ secrets.json
 Thumbs.db
 desktop.ini
 
+# 工作区本地记录（AI 工作日志，非项目产物）
+.workbuddy/
+
 # 构建产物
 dist/
 build/

@@ -29,6 +29,8 @@ async function portIsFree(port) {
 }
 
 // ---------- 1. 模拟上游 LLM ----------
+// flakyN：记录每个模型的调用次数，用于验证「上游 503 后重试」。
+const flakyCalls = new Map();
 const upstream = http.createServer(async (req, res) => {
   const chunks = [];
   for await (const c of req) chunks.push(c);
@@ -36,6 +38,24 @@ const upstream = http.createServer(async (req, res) => {
 
   if (req.url !== "/v1/chat/completions" || req.method !== "POST") {
     res.writeHead(404).end("not found");
+    return;
+  }
+
+  // 抖动模型：前 2 次返回 503，第 3 次成功 —— 验证网关会重试上游过载。
+  if (body.model === "smoke-model-flaky") {
+    const n = (flakyCalls.get(body.model) ?? 0) + 1;
+    flakyCalls.set(body.model, n);
+    if (n <= 2) {
+      res.writeHead(503, { "content-type": "application/json", "retry-after": "1" });
+      res.end(JSON.stringify({ error: { message: "Service temporarily unavailable", type: "api_error", code: null } }));
+      return;
+    }
+  }
+
+  // 业务错误模型：400 属不可重试，应原样透传并记录错误摘要。
+  if (body.model === "smoke-model-bad") {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: { message: "Request parameter validation failed", type: "bad_request", code: "invalid_request" } }));
     return;
   }
 
@@ -69,6 +89,9 @@ process.env.DEEPSEEK_API_KEY = "sk-smoke-upstream";
 process.env.JOYIN_WORKER_MODELS_JSON = JSON.stringify([
   { id: "smoke-model-a", name: "Smoke A" },
   { id: "smoke-model-b", name: "Smoke B" },
+  // 以下两个仅用于上游故障路径测试（不参与 /v1/models 枚举，llm seam 不返回它们）。
+  { id: "smoke-model-flaky", name: "Smoke Flaky" },
+  { id: "smoke-model-bad", name: "Smoke Bad" },
 ]);
 
 // ---------- 2. 共享的 credentials / llm ----------
@@ -344,6 +367,41 @@ let secret = null;
     body: JSON.stringify({ model: "no-such-model", messages: [{ role: "user", content: "x" }] }),
   });
   check("未知模型返回 404", r.status === 404, `status=${r.status}`);
+}
+
+// 3.8 上游 503 重试（网关吸收瞬时过载，调用方应看到 200）
+{
+  const r = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+    body: JSON.stringify({ model: "smoke-model-flaky", messages: [{ role: "user", content: "flaky" }] }),
+  });
+  const j = await r.json();
+  check("上游连续 503 后重试成功", r.status === 200 && j.choices?.[0]?.message?.content === "ECHO:flaky", `status=${r.status} body=${JSON.stringify(j).slice(0, 120)}`);
+  check("503 重试共尝试 3 次", flakyCalls.get("smoke-model-flaky") === 3, `calls=${flakyCalls.get("smoke-model-flaky")}`);
+}
+
+// 3.9 上游 400 不重试（业务错误立即透传）
+{
+  const r = await fetch(`${base}/v1/chat/completions`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${secret}` },
+    body: JSON.stringify({ model: "smoke-model-bad", messages: [{ role: "user", content: "bad" }] }),
+  });
+  const j = await r.json();
+  check("上游 400 原样透传", r.status === 400 && j.error?.detail?.error?.code === "invalid_request", `status=${r.status}`);
+}
+
+// 3.10 失败记录带错误摘要（供 5xx 事后定位）
+{
+  await sleep(80);
+  const j = await (await fetch(`${base}/v1/context/history?limit=20`)).json();
+  const bad = j.data?.find((x) => x.status === 400);
+  check("失败记录含 error 摘要", bad?.error?.message === "Request parameter validation failed" && bad?.error?.code === "invalid_request", JSON.stringify(bad?.error ?? null));
+  check("失败记录不含原文", !JSON.stringify(bad ?? {}).includes("\"messages\""), "无原文");
+  check("summary 含状态码分布", typeof j.summary?.byStatus === "object" && j.summary.byStatus["400"] >= 1, JSON.stringify(j.summary?.byStatus));
+  check("summary 含最近失败列表", Array.isArray(j.summary?.recentFailures) && j.summary.recentFailures.length >= 1, `n=${j.summary?.recentFailures?.length}`);
+  check("成功请求 error 为 null", j.data?.filter((x) => x.status === 200).every((x) => x.error === null), "ok");
 }
 
 // ---------- 4. 固定端口别名 ----------

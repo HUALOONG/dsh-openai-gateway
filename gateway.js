@@ -3,7 +3,7 @@
 //   GET  /v1/models            通过 DSH llm seam 枚举模型
 //   GET  /v1/info              运行状态与监听端口（本插件核心差异化能力）
 import { json, requestBody } from "./util.js";
-import { resolveProvider, buildUpstreamRequest, providerFamily, envModels } from "./providers.js";
+import { resolveProvider, buildUpstreamRequest, providerFamily, envModels, fetchUpstream } from "./providers.js";
 import { countKeys } from "./auth.js";
 import { analyzeContext, recordRequest, listHistory, clearHistory, getHistoryDetail } from "./context.js";
 
@@ -15,15 +15,34 @@ function safeJson(text) {
   }
 }
 
-/** 是否为连接层瞬时故障（响应头之前失败），可安全重放请求。业务 HTTP 错误不在此列。 */
+/** 流式转发时两个 chunk 之间的最大间隔；超过即视为上游停摆。 */
+const STREAM_IDLE_TIMEOUT_MS = 120_000;
+/** 最多尝试次数（含首次）。 */
+const MAX_ATTEMPTS = 4;
+/** 可重放的上游状态码：均为「请求未被受理」语义，出现在响应头阶段，重放安全。 */
+const RETRYABLE_STATUS = new Set([429, 500, 502, 503, 504]);
+/** Retry-After 上限：上游动辄要求 30–60s，同步接口等不起，超过就按本地退避走。 */
+const RETRY_AFTER_CAP_MS = 10_000;
+/** 重试总预算：超过后不再重试，避免「4 × 30s」拖成 120s 让调用方干等。 */
+const RETRY_BUDGET_MS = 45_000;
+
+/** 退避基准序列（毫秒），按尝试次数取，末位复用。 */
+const BACKOFF_STEPS = [500, 1_500, 3_000];
+
+/**
+ * 是否为连接层瞬时故障（响应头之前失败），可安全重放请求。业务 HTTP 错误不在此列。
+ * 覆盖：对端 RST / 连接被拒 / 建连或首字节超时 / 半开连接被复用（socket hang up）。
+ */
 function isRetryableNetworkError(err) {
-  if (!err || err?.name === "AbortError") return false;
+  if (!err) return false;
+  // 客户端主动取消不重试；本端超时由 fetchUpstream 抛 ETIMEDOUT，不走这个分支。
+  if (err.name === "AbortError") return false;
   const code = String(err?.cause?.code ?? err?.code ?? "");
-  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT)$/i.test(code)) {
+  if (/^(ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EHOSTUNREACH|ENETUNREACH|UND_ERR_SOCKET|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT)$/i.test(code)) {
     return true;
   }
   const msg = `${err?.message ?? ""} ${err?.cause?.message ?? ""}`;
-  return /socket hang up|fetch failed|premature close|terminated/i.test(msg);
+  return /socket hang up|fetch failed|premature close|terminated|上游建连超时|上游首字节超时/i.test(msg);
 }
 
 /** 可中断的退避等待，abort 时立即返回。 */
@@ -36,6 +55,40 @@ function backoff(ms, signal) {
       resolve();
     }, { once: true });
   });
+}
+
+/**
+ * 计算第 attempt 次失败后的等待时长：本地退避 × 抖动，并尊重上游 Retry-After。
+ * 抖动用于错开同一时刻的重试，避免多路请求再次挤在同一瞬间打回上游。
+ */
+function retryDelay(attempt, retryAfterHeader) {
+  const base = BACKOFF_STEPS[Math.min(attempt - 1, BACKOFF_STEPS.length - 1)];
+  const hinted = parseRetryAfter(retryAfterHeader);
+  const wait = hinted !== null ? Math.min(hinted, RETRY_AFTER_CAP_MS) : base;
+  return wait + Math.floor(Math.random() * 250);
+}
+
+/** 解析 Retry-After（秒数或 HTTP 日期）。无法解析返回 null。 */
+function parseRetryAfter(raw) {
+  if (!raw) return null;
+  const secs = Number(raw);
+  if (Number.isFinite(secs) && secs >= 0) return Math.round(secs * 1000);
+  const at = Date.parse(raw);
+  if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+  return null;
+}
+
+/** 从上游错误响应体里提取结构化错误信息，便于事后定位。 */
+function upstreamErrorInfo(status, text) {
+  const parsed = safeJson(text);
+  const err = parsed && typeof parsed === "object" ? (parsed.error ?? parsed) : null;
+  const pick = (v) => (typeof v === "string" && v ? v.slice(0, 300) : null);
+  return {
+    status: status ?? null,
+    code: pick(err?.code) ?? pick(parsed?.code),
+    type: pick(err?.type) ?? pick(parsed?.type),
+    message: pick(err?.message) ?? pick(parsed?.message) ?? (typeof parsed === "string" ? pick(parsed) : null),
+  };
 }
 
 /** 补齐 llm seam 未返回的上下文/输出上限（来自 JoyinCode 注入的模型目录）。 */
@@ -134,14 +187,15 @@ export async function handleChatCompletions(req, res, { settings, credentials })
   }
 
   // 请求历史：在 finish 时统一记录（覆盖所有返回路径），带状态码与耗时。
-  // 只记录统计信息，不保存消息原文。
+  // 只记录统计信息，不保存消息原文。失败时额外记下上游错误摘要（5xx 事后定位全靠它）。
   const startedAt = Date.now();
   let recorded = false;
+  let failure = null;
   const recordOnce = (status) => {
     if (recorded) return;
     recorded = true;
     try {
-      recordRequest(body, { status, durationMs: Date.now() - startedAt });
+      recordRequest(body, { status, durationMs: Date.now() - startedAt, error: failure });
     } catch {
       // 记录失败不影响响应
     }
@@ -179,15 +233,39 @@ export async function handleChatCompletions(req, res, { settings, credentials })
     return json(res, 501, { error: { message: upstream.message } });
   }
 
-  // 连接层瞬时故障（ECONNRESET / socket hang up）重试：最多 3 次尝试，指数退避。
-  // 仅重放可判定为网络层的错误；响应头已到达的 HTTP 错误走下面的 !ok 分支，不重试。
-  const MAX_ATTEMPTS = 3;
+  // 重试策略（响应头之前，请求尚未被受理，重放安全）：
+  //   · 连接层瞬时故障（ECONNRESET / socket hang up / 首字节超时）
+  //   · 上游 429 / 5xx 限流与过载
+  // 上游返回 4xx 业务错误时立即透传，不重试。总耗时有预算上限，避免拖到调用方超时。
+  const deadline = startedAt + RETRY_BUDGET_MS;
   let upstreamRes;
   let lastErr;
+  let attempts = 0;
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    attempts = attempt;
     try {
-      upstreamRes = await fetch(upstream.url, upstream.init);
+      // 分阶段超时（建连/首字节）由 fetchUpstream 内部承担，这里只管重试节奏。
+      upstreamRes = await fetchUpstream(upstream.url, { ...upstream.init, signal: controller.signal });
       lastErr = undefined;
+
+      if (upstreamRes.ok) break;
+
+      // 非 2xx：判断是否值得重试。可重试的错误码此刻响应体尚未消费，直接丢弃后重放。
+      if (RETRYABLE_STATUS.has(upstreamRes.status) && attempt < MAX_ATTEMPTS) {
+        const retryAfter = upstreamRes.headers.get("retry-after");
+        const status = upstreamRes.status;
+        // 显式释放本次响应体，避免 socket 被悬挂占用。
+        await upstreamRes.body?.cancel().catch(() => {});
+        upstreamRes = undefined;
+        lastErr = new Error(`upstream HTTP ${status}`);
+        lastErr.upstreamStatus = status;
+        const wait = retryDelay(attempt, retryAfter);
+        if (Date.now() + wait > deadline) break;
+        await backoff(wait, controller.signal);
+        if (controller.signal.aborted) break;
+        continue;
+      }
+      // 不可重试或已达上限：保留 upstreamRes 交给下游统一处理。
       break;
     } catch (err) {
       if (controller.signal.aborted) {
@@ -197,8 +275,11 @@ export async function handleChatCompletions(req, res, { settings, credentials })
         return;
       }
       lastErr = err;
+      upstreamRes = undefined;
       if (attempt < MAX_ATTEMPTS && isRetryableNetworkError(err)) {
-        await backoff(150 * 2 ** (attempt - 1), controller.signal);
+        const wait = retryDelay(attempt, null);
+        if (Date.now() + wait > deadline) break;
+        await backoff(wait, controller.signal);
         if (controller.signal.aborted) {
           if (!res.headersSent && !res.writableEnded) {
             json(res, 499, { error: { message: "客户端已取消请求" } });
@@ -212,17 +293,31 @@ export async function handleChatCompletions(req, res, { settings, credentials })
   }
 
   if (!upstreamRes) {
-    return json(res, 502, {
+    // 走到这里说明全部尝试都失败在响应头之前。区分「连接层故障」与「上游可重试状态码」。
+    const status = lastErr?.upstreamStatus ?? null;
+    const message = status
+      ? `上游持续返回 HTTP ${status}（已重试 ${attempts} 次）`
+      : `上游请求失败：${lastErr?.message ?? lastErr}`;
+    failure = {
+      status,
+      code: status ? `upstream_${status}` : String(lastErr?.cause?.code ?? lastErr?.code ?? "NETWORK_ERROR"),
+      type: status ? "upstream_status" : "network",
+      message,
+    };
+    return json(res, status ?? 502, {
       error: {
-        message: `上游请求失败：${lastErr?.message ?? lastErr}`,
+        message,
         provider: provider.providerId,
         family: upstream.family,
+        attempts,
+        hint: status === 429 || status === 503 ? "上游容量不足，请稍后重试或切换模型" : undefined,
       },
     });
   }
 
   if (!upstreamRes.ok) {
     const text = await upstreamRes.text().catch(() => "");
+    failure = upstreamErrorInfo(upstreamRes.status, text);
     return json(res, upstreamRes.status, {
       error: {
         message: `上游错误（HTTP ${upstreamRes.status}）`,
@@ -246,12 +341,22 @@ export async function handleChatCompletions(req, res, { settings, credentials })
     return;
   }
 
+  // 流式转发：两 chunk 之间超过 STREAM_IDLE_TIMEOUT_MS 视为上游停摆，主动断开并记下原因。
+  // 此时响应头已发出，无法改状态码，但历史上会留下 truncated 标记，避免「静默截断」。
+  let idleTimer = null;
   try {
     for await (const chunk of upstreamRes.body) {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        failure = { status: 200, code: "STREAM_IDLE_TIMEOUT", type: "stream", message: `上游流式停顿超过 ${STREAM_IDLE_TIMEOUT_MS / 1000}s` };
+        upstreamRes.body?.cancel().catch(() => {});
+      }, STREAM_IDLE_TIMEOUT_MS);
       res.write(chunk);
     }
   } catch {
     // 客户端断开或上游中断，controller 已 abort
+  } finally {
+    if (idleTimer) clearTimeout(idleTimer);
   }
   res.end();
 }

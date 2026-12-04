@@ -203,6 +203,7 @@ export function clearHistory() {
 /**
  * 记录一次补全请求。body 为已解析的 OpenAI 请求体。
  * 统计字段始终记录；原文仅在 detailEnabled 时按配置保存，列表端点不下发。
+ * outcome.error 为失败摘要（上游状态码 / 错误码 / 消息），仅统计用，不含 prompt 原文。
  */
 export function recordRequest(body, outcome = {}) {
   if (historyLimit === 0 || !body || typeof body !== "object") return null;
@@ -221,6 +222,9 @@ export function recordRequest(body, outcome = {}) {
       durationMs: outcome.durationMs ?? null,
       stream: body.stream === true,
       hasDetail: detailEnabled,
+      // 失败摘要：网关侧判断的错因（network / upstream_status / stream）+ 上游原始代码与消息。
+      // 成功请求为 null，列表里据此快速筛出异常。
+      error: normalizeError(outcome.error),
     };
     // 可选：保存请求原文，供 /v1/context/detail 按需读取。仅在开启时写入。
     if (detailEnabled) {
@@ -236,6 +240,19 @@ export function recordRequest(body, outcome = {}) {
     // 记录失败不得影响请求本身
     return null;
   }
+}
+
+/** 归一化错误摘要，限制字段长度，避免异常体撑爆环形缓冲。 */
+function normalizeError(err) {
+  if (!err || typeof err !== "object") return null;
+  const cut = (v, n) => (typeof v === "string" && v ? v.slice(0, n) : null);
+  const out = {
+    status: typeof err.status === "number" ? err.status : null,
+    code: cut(err.code, 64),
+    type: cut(err.type, 64),
+    message: cut(err.message, 300),
+  };
+  return out.status === null && !out.code && !out.type && !out.message ? null : out;
 }
 
 /**
@@ -263,6 +280,7 @@ export function getHistoryDetail(seq) {
     model: hit.model,
     status: hit.status,
     durationMs: hit.durationMs,
+    error: hit.error ?? null,
     totalTokens: hit.totalTokens,
     messageCount: analysis.messageCount,
     toolCount: analysis.toolCount,
@@ -284,6 +302,8 @@ export function listHistory(limit = 100) {
   const count = history.length;
   const byCategory = Object.fromEntries(CATEGORIES.map((c) => [c, 0]));
   const sessions = new Map();
+  const byStatus = {};
+  const failures = [];
   let totalTokens = 0;
   let totalDuration = 0;
   let timed = 0;
@@ -294,6 +314,9 @@ export function listHistory(limit = 100) {
       totalDuration += h.durationMs;
       timed += 1;
     }
+    const st = h.status ?? "none";
+    byStatus[st] = (byStatus[st] ?? 0) + 1;
+    if (h.error) failures.push({ seq: h.seq, at: h.at, model: h.model, status: h.status, error: h.error });
     const key = h.sessionId ?? "(unknown)";
     let s = sessions.get(key);
     if (!s) {
@@ -318,6 +341,9 @@ export function listHistory(limit = 100) {
       avgTokens: count > 0 ? Number((totalTokens / count).toFixed(1)) : 0,
       avgDurationMs: timed > 0 ? Number((totalDuration / timed).toFixed(1)) : null,
       byCategory,
+      byStatus,
+      failureCount: failures.length,
+      recentFailures: failures.slice(-10).reverse(),
       sessionCount: sessions.size,
       bySession,
     },

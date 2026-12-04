@@ -316,6 +316,7 @@ node test/smoke.mjs
 | `/v1/chat/completions` 报"未找到模型 x 的 provider" | `GET /v1/models` 看真实可用 id |
 | 上游 `HTTP 403` 含"请升级" | JoyinCode 客户端版本过低，升级后重启 |
 | 上游 `HTTP 400` 含 `at '/include': false schema` | 上游对**缺省 `include`** 字段的间歇性校验回归（实测 2026-12-03 10:42–10:50 连续 400、随后自愈，非稳定故障）；网关已补 `include:{}` 防御（**重启 JoyinCode 生效**），或升级 JoyinCode |
+| 间歇性 `502` / `503` | 上游推理节点过载（实测集中在 4 个 20–160s 短窗口，均随上游恢复自愈）。网关已内置：429/500/502/503/504 **自动重试 4 次**（退避 0.5/1.5/3s + 抖动，尊重 `Retry-After`，总预算 45s）、建连 10s / 首字节 30s 分级超时、流式 120s 停顿检测。异常原因写入网关历史（`error` 字段 + `summary.byStatus` / `recentFailures`），可事后定位 |
 
 ---
 
