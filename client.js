@@ -61,6 +61,97 @@ window.__ModuleLoader__.load({
       return Math.ceil(String(text ?? "").length / 4) + 4;
     }
 
+    /** system / user 消息顶层 <tag> 的中文友好名；未命中时回退显示原始标签名。 */
+    const XML_SECTION_LABELS = {
+      // system 提示词
+      "(开头)": "开头与能力说明",
+      content_policy: "内容安全策略",
+      personal_files_safety: "个人文件安全",
+      regional_conventions: "地区与货币约定",
+      working_modes: "工作模式",
+      agent_loop: "Agent 循环",
+      result_presentation: "结果呈现",
+      final_answer_instructions: "最终答复规范",
+      automations: "自动化任务",
+      tool_use: "工具使用总则",
+      search_routing: "检索路由",
+      agent_mail: "邮件能力",
+      instructions_for_visualizer: "可视化规范",
+      visualizer_examples: "可视化示例",
+      task_management: "任务管理",
+      asking_questions: "提问规范",
+      tool_usage_policy: "工具调用策略",
+      agent_skills: "技能目录",
+      library_routing: "资料库路由",
+      app_development_routing: "应用开发路由",
+      office_skill_routing: "办公文档路由",
+      browser_and_computer_use: "浏览器与电脑控制",
+      plugin_management: "插件与连接器推荐",
+      expert_management: "专家包管理",
+      mcp_configuration: "MCP 配置",
+      html_validation: "HTML 校验",
+      response_language: "响应语言",
+      memory_system: "记忆系统",
+      // user 消息（含运行时注入）
+      "system-reminder": "系统提醒注入",
+      "system-reminder:user-context": "用户上下文注入",
+      "system-reminder:additional-data": "补充数据注入",
+      user_info: "用户环境信息",
+      identity_context: "身份与人格设定",
+      product_identity: "产品身份",
+      tone_and_style: "语气与风格设定",
+      user_custom_instructions: "用户自定义指令",
+      project_context: "项目上下文",
+      project_layout: "项目目录结构",
+      "connector-status": "连接器状态",
+      current_time: "当前时间",
+      user_query: "用户提问",
+      session: "会话消息",
+    };
+
+    /**
+     * 按行首 <tag> 把 system / user 消息切成若干段，并按字符数比例把分类总 token 精确分摊到各段。
+     * 段名来自真实标签（含 data-role 时并入以区分同名标签），不做语义臆造；无标签文本作为「开头」单段。
+     */
+    function splitXmlSections(text, totalTokens) {
+      const lines = String(text ?? "").split("\n");
+      const sections = [];
+      let name = "(开头)";
+      let buf = [];
+      for (const line of lines) {
+        const m = line.match(/^<([A-Za-z_][\w-]*)([^>]*)>/);
+        if (m) {
+          if (buf.length) sections.push({ name, text: buf.join("\n") });
+          const role = m[2].match(/data-role\s*=\s*["']([^"']+)["']/);
+          name = role ? `${m[1]}:${role[1]}` : m[1];
+          buf = [];
+        }
+        buf.push(line);
+      }
+      if (buf.length) sections.push({ name, text: buf.join("\n") });
+      if (sections.length === 0) return [];
+
+      const total = Math.max(0, Number(totalTokens) || 0);
+      const weights = sections.map((s) => Math.max(1, s.text.length));
+      const weightSum = weights.reduce((a, b) => a + b, 0);
+      let allocated = 0;
+      const items = sections.map((s, i) => {
+        let tokens;
+        if (i === sections.length - 1) {
+          tokens = Math.max(0, total - allocated); // 末段吸收舍入误差，保证合计精确
+        } else {
+          tokens = Math.max(0, Math.round((weights[i] / weightSum) * total));
+          allocated += tokens;
+        }
+        const label = XML_SECTION_LABELS[s.name] ?? s.name;
+        const display = s.name === "(开头)" ? label : `${label} · <${s.name}>`;
+        return { role: display, name: display, tokens, content: truncate(s.text) };
+      });
+      // 按估算 token 降序，便于定位最占空间的段落。
+      items.sort((a, b) => b.tokens - a.tokens);
+      return items;
+    }
+
     /** content 可为字符串或 content blocks 数组，归一为可读文本。 */
     function contentToText(content) {
       if (typeof content === "string") return content;
@@ -86,6 +177,8 @@ window.__ModuleLoader__.load({
       const msgs = Array.isArray(detail?.messages) ? detail.messages : [];
       const tools = Array.isArray(detail?.tools) ? detail.tools : [];
       const buckets = { system: [], tools: [], user: [], assistant: [], tool: [] };
+      const systemTexts = [];
+      const userTexts = [];
       for (const m of msgs) {
         const role = typeof m?.role === "string" ? m.role : "unknown";
         let cat = "user";
@@ -93,8 +186,15 @@ window.__ModuleLoader__.load({
         else if (role === "user") cat = "user";
         else if (role === "assistant") cat = "assistant";
         else if (role === "tool" || role === "function") cat = "tool";
-        buckets[cat].push({ role, content: truncate(contentToText(m?.content)) });
+        const text = contentToText(m?.content);
+        if (cat === "system") systemTexts.push(text);
+        else if (cat === "user") userTexts.push(text);
+        else buckets[cat].push({ role, content: truncate(text) });
       }
+      // 系统提示词与用户消息按真实 XML 标签分段，合计 token 与后端分类统计精确一致。
+      const catTokens = (key) => (detail?.categories ?? []).find((c) => c.key === key)?.tokens ?? 0;
+      if (systemTexts.length) buckets.system = splitXmlSections(systemTexts.join("\n"), catTokens("system"));
+      if (userTexts.length) buckets.user = splitXmlSections(userTexts.join("\n"), catTokens("user"));
       for (const t of tools) {
         let compact;
         try {
@@ -189,7 +289,7 @@ window.__ModuleLoader__.load({
                     { onClick: () => toggle(key), style: { display: "flex", alignItems: "center", gap: 8, padding: "7px 2px", cursor: "pointer", fontSize: 12, userSelect: "none" } },
                     h("span", { style: { width: 12, color: "var(--color-text-tertiary, #999)" } }, isOpen ? "▾" : "▸"),
                     h("span", { style: { display: "inline-block", width: 8, height: 8, borderRadius: 2, background: CATEGORY_COLORS[key] } }),
-                    h("span", { style: { flex: 1 } }, CATEGORY_LABELS[key], key === "tools" && items.length > 0 ? h("span", { style: { fontSize: 10, color: "var(--color-text-tertiary, #999)", marginLeft: 6 } }, "按体积降序 · 点单项看 JSON") : null),
+                    h("span", { style: { flex: 1 } }, CATEGORY_LABELS[key], (key === "tools" || key === "system" || key === "user") && items.length > 0 ? h("span", { style: { fontSize: 10, color: "var(--color-text-tertiary, #999)", marginLeft: 6 } }, key === "tools" ? "按体积降序 · 点单项看 JSON" : "按段落降序 · 点段落看原文") : null),
                     h("span", { style: { color: "var(--color-text-tertiary, #999)" } }, `${items.length} 项`),
                     h("span", { style: { color: CATEGORY_COLORS[key], fontFamily: "var(--font-mono, monospace)" } }, `+${cat?.tokens ?? 0}`),
                   ),
@@ -202,8 +302,8 @@ window.__ModuleLoader__.load({
                         : items.map((item, i) => {
                             const itemKey = `${key}:${i}`;
                             const itemOpen = openItems[itemKey] === true;
-                            if (key === "tools") {
-                              // 工具定义：排行行（序号 + 名称 + token + 相对占比条），点开看 JSON 原文。
+                            if (key === "tools" || key === "system" || key === "user") {
+                              // 工具定义 / 系统提示词 / 用户消息：排行行（序号 + 名称 + token + 相对占比条），点开看原文。
                               const maxTokens = items[0]?.tokens ?? 1;
                               const share = (item.tokens ?? 0) / (cat?.tokens || 1);
                               const barWidth = maxTokens > 0 ? ((item.tokens ?? 0) / maxTokens) * 100 : 0;
@@ -212,12 +312,12 @@ window.__ModuleLoader__.load({
                                 { key: itemKey, style: { border: "1px solid var(--color-border-tertiary, #333)", borderRadius: 6, overflow: "hidden", marginBottom: 4 } },
                                 h(
                                   "div",
-                                  { onClick: () => toggleItem(itemKey), title: "点击查看工具定义 JSON", style: { display: "flex", alignItems: "center", gap: 8, padding: "5px 8px", cursor: "pointer", fontSize: 11, userSelect: "none" } },
+                                  { onClick: () => toggleItem(itemKey), title: key === "tools" ? "点击查看工具定义 JSON" : key === "user" ? "点击查看该段用户消息原文" : "点击查看该段系统提示词原文", style: { display: "flex", alignItems: "center", gap: 8, padding: "5px 8px", cursor: "pointer", fontSize: 11, userSelect: "none" } },
                                   h("span", { style: { width: 16, color: "var(--color-text-tertiary, #999)", fontFamily: "var(--font-mono, monospace)" } }, `#${i + 1}`),
                                   h("span", { style: { width: 14, color: "var(--color-text-tertiary, #999)" } }, itemOpen ? "▾" : "▸"),
                                   h("span", { style: { flex: 1, minWidth: 0, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" } }, item.name ?? item.role),
-                                  h("div", { style: { width: 60, height: 6, borderRadius: 3, background: "var(--color-border-tertiary, #444)", overflow: "hidden" } }, h("div", { style: { width: `${barWidth.toFixed(1)}%`, height: "100%", background: CATEGORY_COLORS.tools } })),
-                                  h("span", { style: { width: 56, textAlign: "right", color: CATEGORY_COLORS.tools, fontFamily: "var(--font-mono, monospace)" } }, `${item.tokens ?? 0} tok`),
+                                  h("div", { style: { width: 60, height: 6, borderRadius: 3, background: "var(--color-border-tertiary, #444)", overflow: "hidden" } }, h("div", { style: { width: `${barWidth.toFixed(1)}%`, height: "100%", background: CATEGORY_COLORS[key] } })),
+                                  h("span", { style: { width: 56, textAlign: "right", color: CATEGORY_COLORS[key], fontFamily: "var(--font-mono, monospace)" } }, `${item.tokens ?? 0} tok`),
                                   h("span", { style: { width: 42, textAlign: "right", color: "var(--color-text-tertiary, #999)" } }, `${(share * 100).toFixed(1)}%`),
                                 ),
                                 itemOpen &&

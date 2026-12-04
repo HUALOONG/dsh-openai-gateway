@@ -211,7 +211,14 @@ curl -X DELETE http://127.0.0.1:9527/v1/context/history  # 清空（仅本机）
 
 **JoyinCode 内页面**：插件同时声明了 client 半（`client.js`，零构建、原生 `React.createElement`），在**左侧栏「更多」菜单**中新增「网关洞察」入口，点击打开独立主页面。页面通过**同源** `fetch` 拉取数据（host 半已把路由注册到 DSH WebServer），无跨域问题，也无需网关密钥。默认每 5 秒轮询列表，可暂停。
 
-**查看上下文详情**：点击任意请求记录即展开详情面板（布局仿 dsh-context 的上下文浏览器）：按「系统提示词 / 工具定义 / 用户消息 / 助手消息 / 工具结果」五类列出项数与估算 token，每类可展开查看逐条原文（工具定义以名称 + JSON 展示）。详情通过 `fetch("/v1/context/detail?seq=N")` 按需拉取并缓存在页面内，不随轮询下发。
+**查看上下文详情**：点击任意请求记录即展开详情面板（布局仿 dsh-context 的上下文浏览器）：按「系统提示词 / 工具定义 / 用户消息 / 助手消息 / 工具结果」五类列出项数与估算 token，每类可展开查看逐条原文。
+
+- **系统提示词**：按请求中真实的顶层 `<tag>` 切成若干段（如 `<plugin_management>`、`<memory_system>`），按估算 token 降序排行，点段落展开该段原文。
+- **用户消息**：同样按真实 `<tag>` 分段（如 `<user_info>`、`<identity_context>`、`<tone_and_style>`、`<connector-status>`、`<user_query>`），带 `data-role` 的同名标签会标注角色以区分。这样可把**运行时注入内容与用户真正提问分开**查看——实测某请求用户消息共 1,577 tok，最大段 `tone_and_style` 占 629 tok，而 `<user_query>` 仅数 tok。
+- 两类的段名均取自真实标签（附中文友好名，未命中则显示原标签），无标签文本作为「开头」单段；各段 token 按字符比例分摊，**合计与该类统计精确一致**。
+- **工具定义**：按体积降序排行，点单项展开完整 JSON。
+
+详情通过 `fetch("/v1/context/detail?seq=N")` 按需拉取并缓存在页面内，不随轮询下发。
 
 > 局限：OpenAI 协议无「注入内容 / 技能注入」语义（这两类依赖 DSH 内部投影），故不展示；「第 N 轮 · 第 M 步」的精确切分网关拿不到，页面以「单次请求快照 + 时间」近似。原文中的图片块以 `[图片]` 占位。
 
@@ -308,6 +315,7 @@ node test/smoke.mjs
 | `401 无效或缺失的网关 API Key` | 用 `POST /v1/keys` 新建；或 `manage.mjs sync` 自动处理 |
 | `/v1/chat/completions` 报"未找到模型 x 的 provider" | `GET /v1/models` 看真实可用 id |
 | 上游 `HTTP 403` 含"请升级" | JoyinCode 客户端版本过低，升级后重启 |
+| 上游 `HTTP 400` 含 `at '/include': false schema` | 上游对**缺省 `include`** 字段的间歇性校验回归（实测 2026-12-03 10:42–10:50 连续 400、随后自愈，非稳定故障）；网关已补 `include:{}` 防御（**重启 JoyinCode 生效**），或升级 JoyinCode |
 
 ---
 
